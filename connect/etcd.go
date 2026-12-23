@@ -12,6 +12,8 @@ import (
 
 	etcdclient "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
+
+	etcdkind "github.com/tarantool/go-storage/v2/internal/errkind/etcd"
 )
 
 func createEtcdClient(ctx context.Context, cfg Config) (*etcdclient.Client, CleanupFunc, error) {
@@ -60,7 +62,7 @@ func createEtcdClient(ctx context.Context, cfg Config) (*etcdclient.Client, Clea
 
 	client, clientErr := etcdclient.New(etcdConfig)
 	if clientErr != nil {
-		return nil, nil, fmt.Errorf("%w: %w", errFailedEtcdClient, clientErr)
+		return nil, nil, fmt.Errorf("%w: %w", errFailedEtcdClient, etcdkind.Mark(clientErr, false))
 	}
 
 	statusCtx, statusCancel := context.WithTimeout(ctx, cfg.dialTimeout())
@@ -80,7 +82,7 @@ func createEtcdClient(ctx context.Context, cfg Config) (*etcdclient.Client, Clea
 	_ = client.Close()
 
 	return nil, nil, fmt.Errorf("%w: failed to connect to %v: %w",
-		errFailedEtcdClient, endpoints, statusErr)
+		errFailedEtcdClient, endpoints, etcdkind.Mark(statusErr, false))
 }
 
 func validateSSLConfig(cfg SSLConfig) error {

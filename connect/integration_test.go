@@ -22,6 +22,7 @@ import (
 
 	"github.com/tarantool/go-storage/v2"
 	"github.com/tarantool/go-storage/v2/connect"
+	"github.com/tarantool/go-storage/v2/driver"
 	"github.com/tarantool/go-storage/v2/operation"
 	etcdtest "github.com/tarantool/go-storage/v2/test_helpers/etcd"
 )
@@ -449,6 +450,7 @@ func TestNewEtcdStorage_InvalidCredentials(t *testing.T) {
 	_, _, err := connect.NewEtcdStorage(ctx, cfg)
 	require.Error(t, err)
 	require.ErrorContains(t, err, "authentication failed, invalid user ID or password")
+	require.ErrorIs(t, err, driver.ErrUnauthenticated)
 }
 
 func TestNewEtcdStorage_ValidCredentials(t *testing.T) {
@@ -492,6 +494,7 @@ func TestNewTCSStorage_InvalidCredentials(t *testing.T) {
 	})
 	require.Error(t, err)
 	require.ErrorContains(t, err, "supplied credentials are invalid")
+	require.ErrorIs(t, err, driver.ErrUnauthenticated)
 }
 
 func TestNewEtcdStorage_WithTLSEncryptedKeyAndPassword(t *testing.T) {

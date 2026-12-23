@@ -12,6 +12,8 @@ import (
 	"github.com/tarantool/go-tarantool/v3"
 
 	"github.com/tarantool/go-storage/v2/driver"
+	"github.com/tarantool/go-storage/v2/internal/errkind"
+	tarantoolkind "github.com/tarantool/go-storage/v2/internal/errkind/tarantool"
 	goOperation "github.com/tarantool/go-storage/v2/operation"
 	goPredicate "github.com/tarantool/go-storage/v2/predicate"
 	"github.com/tarantool/go-storage/v2/tx"
@@ -49,6 +51,7 @@ func New(client Client) *Driver {
 
 // Execute executes a transactional operation with conditional logic.
 // It processes predicates to determine whether to execute thenOps or elseOps.
+// An error has one of the kinds of the driver package if TCS tells enough of it.
 //
 // TCS refuses a transaction with a predicate on the version or the value of a
 // key that does not exist, while in etcd such a predicate is just true or false.
@@ -121,11 +124,14 @@ func (d *Driver) executeOnce(
 	req := tarantool.NewCallRequest("config.storage.txn").
 		Args([]any{txnArg}).Context(ctx)
 
+	// Nothing is sent if the context has ended already.
+	writes := ctx.Err() == nil && errkind.Writes(thenOps, elseOps)
+
 	var result []txnResponse
 
 	switch err := d.conn.Do(req).GetTyped(&result); {
 	case err != nil:
-		return tx.Response{}, fmt.Errorf("failed to execute transaction: %w", err)
+		return tx.Response{}, fmt.Errorf("failed to execute transaction: %w", tarantoolkind.Mark(err, writes))
 	case len(result) != 1:
 		return tx.Response{}, fmt.Errorf("%w: expected 1 response, got %d", ErrUnexpectedResponse, len(result))
 	}

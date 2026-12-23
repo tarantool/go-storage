@@ -28,6 +28,12 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
   `ReadHolder` and `Fence`. `Locker`, `Factory`, `driver.Driver` and `Storage`
   are unchanged; for an implementation without the optional interfaces the
   functions return `ErrUnsupported`.
+- driver: kinds of errors that etcd and TCS have in common, to be told apart with
+  `errors.Is`: `ErrPermissionDenied`, `ErrUnauthenticated`, `ErrNotLeader`,
+  `ErrTooLarge` and `ErrOutcomeUnknown`. The first four mean that nothing was
+  carried out, the last one that a transaction with a write may have been. The
+  error of the storage is still in the chain, and the text of the kind is added
+  to its text. `connect` tells `ErrUnauthenticated` too.
 
 ### Changed
 
@@ -42,6 +48,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Fixed
 
+- driver/tcs: the error of an instance that is not the leader could not be read
+  when it named the leader: `msgpack: unknown ext id=2` was returned instead.
 - integrity: `CodecBuilder.WithSingleSigCompact` no longer rejects a codec that
   only signs or only verifies. Build checked that the generator, the validator
   and the top-level namer each had exactly one signature location, but a codec
