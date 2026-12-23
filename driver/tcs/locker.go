@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"sync"
 	"time"
 
@@ -18,6 +17,27 @@ import (
 // not advertise both the ttl and keepalive features required by the locker.
 var ErrUnsupportedFeatures = errors.New("tcs locker: server does not support ttl+keepalive — schema upgrade required")
 
+const (
+	// keepaliveDivisor sets keepalive cadence to ttl/keepaliveDivisor; the
+	// divisor must satisfy
+	// replication_synchro_timeout + RTT < ttl/keepaliveDivisor.
+	keepaliveDivisor = 3
+
+	// retryDivisor sets the pause after a failed renewal to a part of the
+	// keepalive cadence, maxRetryPause bounds it for a long TTL.
+	retryDivisor  = 4
+	maxRetryPause = time.Second
+
+	// marginDivisor sets the part of the TTL by which the holder gives the lock
+	// up earlier than the server does: a timer may fire late on a busy machine,
+	// and the clocks may differ in speed.
+	marginDivisor = 20
+
+	// cleanupTimeout bounds the removal of a key that is no longer needed: the
+	// server removes it by the TTL anyway.
+	cleanupTimeout = 5 * time.Second
+)
+
 // tcsLocker implements "smallest mod_revision wins" locking over the prefix
 // `name + "/"`. Each attempt writes a unique ephemeral key with a TTL renewed
 // at ttl/3 cadence, which assumes replication_synchro_timeout + RTT < ttl/3
@@ -29,13 +49,25 @@ type tcsLocker struct {
 	//nolint:containedctx // lifeCtx scopes the locker; cancellation aborts a blocking Lock.
 	lifeCtx context.Context
 
-	mu          sync.Mutex
-	held        bool
-	myKey       string
-	myRev       int64
-	stopKA      chan struct{}
-	expired     chan struct{}
-	expiredOnce *sync.Once
+	mu sync.Mutex
+	// lease is the one of the last successful acquire until Unlock, whether it
+	// has ended or not.
+	lease *lockLease
+}
+
+// lockLease is the right of one attempt to its key. It ends with the lifetime
+// context, with Unlock, when the server says that the key is gone, and when the
+// TTL runs out by the local clock.
+type lockLease struct {
+	key string
+	//nolint:containedctx // ctx is the state of the lease: it is done when the lease has ended.
+	ctx context.Context
+	// end ends the lease. It may be called many times.
+	end context.CancelFunc
+	// expiry ends the lease shortly before the TTL runs out. The time is counted
+	// by the monotonic clock from before the request that made the server count,
+	// so the lease ends here earlier than the key does there.
+	expiry *time.Timer
 }
 
 //nolint:gochecknoglobals // shared pre-closed channel returned when no acquire has happened.
@@ -49,7 +81,16 @@ var closedDone = func() chan struct{} {
 var _ locker.Locker = (*tcsLocker)(nil)
 
 // NewLocker requires name to start with '/' and not end with '/' (e.g.
-// "/my/lock"). Cancel ctx to stop the keepalive goroutine.
+// "/my/lock"). Cancel ctx to stop the keepalive goroutine: Done is closed at
+// once, and the key stays on the server until its TTL runs out or Unlock is
+// called.
+//
+// Done is closed no later than the TTL runs out on the server, also when the
+// server cannot be reached. A renewal that fails is tried again within the TTL.
+// If the key goes earlier than that, because it was deleted or the clock of the
+// server jumped, Done is closed by the next renewal, within a third of the TTL.
+//
+// The TTL is rounded down to whole seconds, one second is the least.
 //
 // Returns ErrUnsupportedFeatures if the TCS server does not advertise
 // features.ttl and features.keepalive.
@@ -81,157 +122,43 @@ func (d *Driver) NewLocker(ctx context.Context, name string, opts ...locker.Opti
 }
 
 func (l *tcsLocker) Lock(ctx context.Context) error {
-	l.mu.Lock()
-	if l.held {
-		l.mu.Unlock()
-		return nil
-	}
-
-	l.mu.Unlock()
-
-	myKey := l.name + "/" + uuid.NewString()
-
-	myRev, err := putWithTTL(ctx, l.conn, myKey, "", l.ttlSec)
+	err := l.acquire(ctx, true)
 	if err != nil {
 		return fmt.Errorf("tcs locker: lock %s: %w", l.name, err)
 	}
 
-	stopKA := make(chan struct{})
-	expired := make(chan struct{})
-	expiredOnce := &sync.Once{}
-
-	go l.keepaliveLoop(myKey, stopKA, expired, expiredOnce)
-
-	cleanupOnFail := func() { //nolint:contextcheck // cleanup must run even when ctx is already canceled.
-		close(stopKA)
-
-		_ = deletePath(context.Background(), l.conn, myKey)
-	}
-
-	for {
-		entries, err := getPrefix(ctx, l.conn, l.name+"/")
-		if err != nil {
-			cleanupOnFail()
-			return fmt.Errorf("tcs locker: lock %s: list: %w", l.name, err)
-		}
-
-		if isSmallestRev(entries, myRev) {
-			l.mu.Lock()
-			l.held = true
-			l.myKey = myKey
-			l.myRev = myRev
-			l.stopKA = stopKA
-			l.expired = expired
-			l.expiredOnce = expiredOnce
-			l.mu.Unlock()
-
-			return nil
-		}
-
-		watchKey := predecessorKey(entries, myRev, l.name+"/")
-
-		notified := make(chan struct{}, 1)
-
-		watcher, werr := l.conn.NewWatcher("config.storage:"+watchKey, func(_ tarantool.WatchEvent) {
-			select {
-			case notified <- struct{}{}:
-			default:
-			}
-		})
-		if werr != nil {
-			cleanupOnFail()
-			return fmt.Errorf("tcs locker: lock %s: watch: %w", l.name, werr)
-		}
-
-		select {
-		case <-notified:
-		case <-ctx.Done():
-			watcher.Unregister()
-			cleanupOnFail()
-
-			return fmt.Errorf("tcs locker: lock %s: %w", l.name, ctx.Err())
-		case <-l.lifeCtx.Done():
-			watcher.Unregister()
-			cleanupOnFail()
-
-			return fmt.Errorf("tcs locker: lock %s: lifetime context: %w", l.name, l.lifeCtx.Err())
-		case <-expired:
-			watcher.Unregister()
-			// TTL expiry already removed our key — no cleanup needed.
-			return fmt.Errorf("tcs locker: lock %s: %w", l.name, locker.ErrSessionExpired)
-		}
-
-		watcher.Unregister()
-	}
+	return nil
 }
 
 func (l *tcsLocker) TryLock(ctx context.Context) error {
-	l.mu.Lock()
-	if l.held {
-		l.mu.Unlock()
+	err := l.acquire(ctx, false)
+
+	switch {
+	case errors.Is(err, locker.ErrLocked):
+		return locker.ErrLocked
+	case err != nil:
+		return fmt.Errorf("tcs locker: try-lock %s: %w", l.name, err)
+	default:
 		return nil
 	}
-
-	l.mu.Unlock()
-
-	myKey := l.name + "/" + uuid.NewString()
-
-	myRev, err := putWithTTL(ctx, l.conn, myKey, "", l.ttlSec)
-	if err != nil {
-		return fmt.Errorf("tcs locker: try-lock %s: %w", l.name, err)
-	}
-
-	entries, err := getPrefix(ctx, l.conn, l.name+"/")
-	if err != nil {
-		//nolint:contextcheck // cleanup must run even when ctx is already canceled.
-		_ = deletePath(context.Background(), l.conn, myKey)
-		return fmt.Errorf("tcs locker: try-lock %s: list: %w", l.name, err)
-	}
-
-	if !isSmallestRev(entries, myRev) {
-		//nolint:contextcheck // cleanup must run even when ctx is already canceled.
-		_ = deletePath(context.Background(), l.conn, myKey)
-
-		return locker.ErrLocked
-	}
-
-	stopKA := make(chan struct{})
-	expired := make(chan struct{})
-	expiredOnce := &sync.Once{}
-
-	go l.keepaliveLoop(myKey, stopKA, expired, expiredOnce)
-
-	l.mu.Lock()
-	l.held = true
-	l.myKey = myKey
-	l.myRev = myRev
-	l.stopKA = stopKA
-	l.expired = expired
-	l.expiredOnce = expiredOnce
-	l.mu.Unlock()
-
-	return nil
 }
 
 func (l *tcsLocker) Unlock(ctx context.Context) error {
 	l.mu.Lock()
-	defer l.mu.Unlock()
+	lease := l.lease
 
-	if !l.held {
+	l.lease = nil
+	l.mu.Unlock()
+
+	if lease == nil {
 		return locker.ErrLockReleased
 	}
 
-	close(l.stopKA)
-	l.expiredOnce.Do(func() { close(l.expired) })
+	// A renewal in flight is canceled. If the server carries it out after the
+	// deletion, it finds no key and does not create one.
+	lease.end()
 
-	myKey := l.myKey
-
-	l.held = false
-	l.myKey = ""
-	l.myRev = 0
-	l.stopKA = nil
-
-	err := deletePath(ctx, l.conn, myKey)
+	err := deletePath(ctx, l.conn, lease.key)
 	if err != nil {
 		return fmt.Errorf("tcs locker: unlock %s: %w", l.name, err)
 	}
@@ -243,87 +170,245 @@ func (l *tcsLocker) Done() <-chan struct{} {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if l.expired == nil {
+	if l.lease == nil {
 		return closedDone
 	}
 
-	return l.expired
+	return l.lease.ctx.Done()
 }
 
 func (l *tcsLocker) Key() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	return l.myKey
+	if l.lease == nil {
+		return ""
+	}
+
+	return l.lease.key
 }
 
-// keepaliveDivisor sets keepalive cadence to ttl/keepaliveDivisor; the divisor
-// must satisfy replication_synchro_timeout + RTT < ttl/keepaliveDivisor.
-const keepaliveDivisor = 3
+func (l *tcsLocker) ttl() time.Duration {
+	return time.Duration(l.ttlSec) * time.Second
+}
 
-func (l *tcsLocker) keepaliveLoop(myKey string, stop <-chan struct{}, expired chan struct{}, once *sync.Once) {
-	interval := max(time.Duration(l.ttlSec)*time.Second/keepaliveDivisor, time.Second)
+// leaseTime is how long a lease lasts from before the request that wrote or
+// renewed the key.
+func (l *tcsLocker) leaseTime() time.Duration {
+	return l.ttl() - l.ttl()/marginDivisor
+}
 
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+// acquire puts a key of its own into the queue and returns nil when it is the
+// first one there. Until then it waits if wait is set, and returns
+// locker.ErrLocked otherwise.
+func (l *tcsLocker) acquire(ctx context.Context, wait bool) error {
+	l.mu.Lock()
+	last := l.lease
+	l.mu.Unlock()
+
+	if last != nil {
+		if last.ctx.Err() == nil {
+			return nil
+		}
+
+		// The lock was lost, but the key may still be there, and the new one
+		// would wait for it.
+		l.removeKey(ctx, last.key)
+	}
+
+	if l.lifeCtx.Err() != nil {
+		return fmt.Errorf("lifetime context: %w", l.lifeCtx.Err())
+	}
+
+	lease := l.newLease()
+
+	err := l.takeTurn(ctx, lease, wait)
+	if err != nil {
+		lease.end()
+		lease.expiry.Stop()
+
+		// The key may be there even if the write of it failed. It must be
+		// removed even when ctx is already canceled.
+		l.removeKey(context.WithoutCancel(ctx), lease.key)
+
+		return err
+	}
+
+	l.mu.Lock()
+	l.lease = lease
+	l.mu.Unlock()
+
+	return nil
+}
+
+func (l *tcsLocker) newLease() *lockLease {
+	ctx, end := context.WithCancel(l.lifeCtx)
+
+	return &lockLease{
+		key:    l.name + "/" + uuid.NewString(),
+		ctx:    ctx,
+		end:    end,
+		expiry: time.AfterFunc(l.leaseTime(), end),
+	}
+}
+
+// takeTurn writes the key of the lease, keeps it alive and waits until no other
+// key is before it.
+func (l *tcsLocker) takeTurn(ctx context.Context, lease *lockLease, wait bool) error {
+	// No request outlives the lease.
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	defer context.AfterFunc(lease.ctx, cancel)() //nolint:contextcheck // the lease has a context of its own.
+
+	sent := time.Now()
+
+	myRev, err := putWithTTL(reqCtx, l.conn, lease.key, "", l.ttlSec)
+	if err != nil {
+		return l.reasonOr(ctx, lease, err)
+	}
+
+	go l.keepaliveLoop(lease, sent) //nolint:contextcheck // it lives as long as the lease, not as ctx.
+
+	var (
+		watched  string
+		watcher  tarantool.Watcher
+		notified = make(chan struct{}, 1)
+	)
+
+	defer func() {
+		if watcher != nil {
+			watcher.Unregister()
+		}
+	}()
+
+	for {
+		entries, err := getPrefix(reqCtx, l.conn, l.name+"/")
+		if err != nil {
+			return l.reasonOr(ctx, lease, fmt.Errorf("list: %w", err))
+		}
+
+		predecessor, queued := findPredecessor(entries, myRev)
+
+		switch {
+		case !queued || lease.ctx.Err() != nil:
+			return l.reasonOr(ctx, lease, locker.ErrSessionExpired)
+		case predecessor == "":
+			return nil
+		case !wait:
+			return locker.ErrLocked
+		}
+
+		// A new watcher is notified at once, so the queue is read again after
+		// the watcher of a predecessor is there: the predecessor may have gone
+		// before that. The watcher then stays until the predecessor changes.
+		if predecessor != watched {
+			if watcher != nil {
+				watcher.Unregister()
+			}
+
+			watched = predecessor
+
+			watcher, err = l.conn.NewWatcher("config.storage:"+watched, func(_ tarantool.WatchEvent) {
+				select {
+				case notified <- struct{}{}:
+				default:
+				}
+			})
+			if err != nil {
+				watcher = nil
+
+				return l.reasonOr(ctx, lease, fmt.Errorf("watch: %w", err))
+			}
+		}
+
+		select {
+		case <-notified:
+		case <-reqCtx.Done():
+			return l.reasonOr(ctx, lease, reqCtx.Err())
+		}
+	}
+}
+
+// reasonOr returns why the attempt has to stop if a context or the lease has
+// ended, and err otherwise.
+func (l *tcsLocker) reasonOr(ctx context.Context, lease *lockLease, err error) error {
+	switch {
+	case ctx.Err() != nil:
+		return ctx.Err() //nolint:wrapcheck // Lock and TryLock wrap it.
+	case l.lifeCtx.Err() != nil:
+		return fmt.Errorf("lifetime context: %w", l.lifeCtx.Err())
+	case lease.ctx.Err() != nil:
+		return locker.ErrSessionExpired
+	default:
+		return err
+	}
+}
+
+// removeKey deletes the key if the server can be reached.
+func (l *tcsLocker) removeKey(ctx context.Context, key string) {
+	ctx, cancel := context.WithTimeout(ctx, min(l.ttl(), cleanupTimeout))
+	defer cancel()
+
+	_ = deletePath(ctx, l.conn, key)
+}
+
+// keepaliveLoop renews the key until the lease ends. sent is the time before
+// the request that wrote the key.
+func (l *tcsLocker) keepaliveLoop(lease *lockLease, sent time.Time) {
+	defer lease.expiry.Stop()
+
+	interval := l.ttl() / keepaliveDivisor
+
+	next := time.NewTimer(time.Until(sent.Add(interval)))
+	defer next.Stop()
 
 	for {
 		select {
-		case <-stop:
+		case <-lease.ctx.Done():
 			return
-		case <-l.lifeCtx.Done():
+		case <-next.C:
+		}
+
+		sent = time.Now()
+
+		// A try that hangs must leave time for another one.
+		ctx, cancel := context.WithTimeout(lease.ctx, interval)
+		alive, err := keepalivePath(ctx, l.conn, lease.key, l.ttlSec)
+
+		cancel()
+
+		switch {
+		case err != nil:
+			// The key lives on for the rest of its TTL.
+			next.Reset(min(interval/retryDivisor, maxRetryPause))
+		case !alive:
+			lease.end()
 			return
-		case <-ticker.C:
-			err := keepalivePath(l.lifeCtx, l.conn, myKey, l.ttlSec)
-			if err != nil {
-				once.Do(func() { close(expired) })
-				return
-			}
+		default:
+			lease.expiry.Reset(time.Until(sent.Add(l.leaseTime())))
+			next.Reset(time.Until(sent.Add(interval)))
 		}
 	}
 }
 
-func isSmallestRev(entries []lockEntry, myRev int64) bool {
-	if len(entries) == 0 {
-		return true
-	}
+// findPredecessor returns the path of the entry with the largest mod_revision
+// strictly less than myRev, or "" when none exists, and whether the entry with
+// myRev is there itself.
+func findPredecessor(entries []lockEntry, myRev int64) (string, bool) {
+	var (
+		predecessor lockEntry
+		queued      bool
+	)
 
 	for _, e := range entries {
-		if e.ModRevision < myRev {
-			return false
-		}
-	}
-
-	return true
-}
-
-// predecessorKey returns the entry with the largest mod_revision strictly less
-// than myRev, or prefix when none exists (so the watcher fires on any change).
-func predecessorKey(entries []lockEntry, myRev int64, prefix string) string {
-	sorted := make([]lockEntry, len(entries))
-	copy(sorted, entries)
-	slices.SortFunc(sorted, func(a, b lockEntry) int {
 		switch {
-		case a.ModRevision < b.ModRevision:
-			return -1
-		case a.ModRevision > b.ModRevision:
-			return 1
-		default:
-			return 0
-		}
-	})
-
-	predecessor := ""
-
-	for _, e := range sorted {
-		if e.ModRevision < myRev {
-			predecessor = e.Path
+		case e.ModRevision == myRev:
+			queued = true
+		case e.ModRevision < myRev && e.ModRevision > predecessor.ModRevision:
+			predecessor = e
 		}
 	}
 
-	if predecessor == "" {
-		return prefix
-	}
-
-	return predecessor
+	return predecessor.Path, queued
 }

@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tarantool/go-tarantool/v3"
 
 	"github.com/tarantool/go-storage/v2/driver/tcs"
 	"github.com/tarantool/go-storage/v2/locker"
@@ -326,8 +329,9 @@ func TestLocker_Done_ClosedAfterUnlock(t *testing.T) {
 	}
 }
 
-//nolint:paralleltest // uses a short TTL + real time.Sleep; running in parallel races on shared TTL state.
 func TestLocker_Done_FiresOnSessionLoss(t *testing.T) {
+	t.Parallel()
+
 	ctx := context.Background()
 
 	driver, doneFn := createTestLockerDriver(ctx, t)
@@ -344,20 +348,183 @@ func TestLocker_Done_FiresOnSessionLoss(t *testing.T) {
 
 	doneCh := lock.Done()
 
-	// Cancel lifetime: keepalive stops, TTL is no longer renewed. We don't
-	// explicitly close `expired` from the lifeCtx path; rely on the next
-	// keepalive attempt failing (or the test relies on real TTL expiry on
-	// the server). To keep this deterministic, we wait at most TTL+slack
-	// and accept a skip if the harness can't surface the loss in time.
+	// Cancel lifetime: keepalive stops, TTL is no longer renewed.
 	lifeCancel()
 
 	select {
 	case <-doneCh:
 	case <-time.After(lockerTestTTL + lockerTestSlack):
-		// Backend may not surface session loss without an explicit failed
-		// keepalive — skip if the harness can't trigger one in time.
-		t.Skip("Done() did not fire within TTL+slack on this backend")
+		t.Fatal("Done() must be closed with the lifetime context")
 	}
+
+	require.NoError(t, lock.Unlock(ctx))
+}
+
+func TestLocker_Done_FiresOnKeyLoss(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	driver, done := createTestLockerDriver(ctx, t)
+	defer done()
+
+	lock, err := driver.NewLocker(ctx, testLockerKey(t, "deleted"), locker.WithTTL(lockerTestTTL))
+	require.NoError(t, err)
+
+	require.NoError(t, lock.Lock(ctx))
+
+	cleanupTestKey(ctx, driver, []byte(lock.Key()))
+
+	select {
+	case <-lock.Done():
+	case <-time.After(lockerTestTTL + lockerTestSlack):
+		t.Fatal("Done() must be closed when the key of the holder is gone")
+	}
+
+	require.NoError(t, lock.Unlock(ctx))
+}
+
+// TestLocker_CutOffHolder cuts the holder off for longer than the TTL: the lock
+// goes to the one who waits, and the holder must know it by then.
+func TestLocker_CutOffHolder(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	driver, done := createTestLockerDriver(ctx, t)
+	defer done()
+
+	proxy := newTestProxy(t, tcsEndpoints[0])
+	name := testLockerKey(t, "cut-off")
+
+	holder, err := tcs.New(proxy.connect(ctx, t)).NewLocker(ctx, name, locker.WithTTL(lockerTestTTL))
+	require.NoError(t, err)
+
+	require.NoError(t, holder.Lock(ctx))
+
+	proxy.hold()
+
+	waitCtx, cancel := context.WithTimeout(ctx, lockerTestTTL+lockerTestSlack)
+	defer cancel()
+
+	next, err := driver.NewLocker(ctx, name, locker.WithTTL(lockerTestTTL))
+	require.NoError(t, err)
+
+	require.NoError(t, next.Lock(waitCtx))
+
+	select {
+	case <-holder.Done():
+	default:
+		t.Fatal("Done() of the holder must be closed before another one gets the lock")
+	}
+
+	// The late requests of the former holder do not hurt the new one.
+	proxy.release()
+	require.NoError(t, holder.Unlock(ctx))
+
+	contender, err := driver.NewLocker(ctx, name, locker.WithTTL(lockerTestTTL))
+	require.NoError(t, err)
+
+	require.ErrorIs(t, contender.TryLock(ctx), locker.ErrLocked)
+	require.NoError(t, next.Unlock(ctx))
+}
+
+// testProxy is a TCP proxy that can hold everything back, as a network does
+// that loses the packets: the connections stay open.
+type testProxy struct {
+	address string
+
+	mu   sync.Mutex
+	open chan struct{} // It is closed while the data goes through.
+}
+
+func newTestProxy(t *testing.T, target string) *testProxy {
+	t.Helper()
+
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0") //nolint:exhaustruct
+	require.NoError(t, err)
+
+	proxy := &testProxy{address: listener.Addr().String(), mu: sync.Mutex{}, open: make(chan struct{})}
+	close(proxy.open)
+
+	t.Cleanup(func() { _ = listener.Close() })
+
+	go func() {
+		for {
+			client, err := listener.Accept()
+			if err != nil {
+				return
+			}
+
+			server, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", target) //nolint:exhaustruct
+			if err != nil {
+				_ = client.Close()
+				continue
+			}
+
+			go proxy.pipe(client, server)
+			go proxy.pipe(server, client)
+		}
+	}()
+
+	return proxy
+}
+
+func (p *testProxy) pipe(dst, src net.Conn) {
+	defer func() {
+		_ = dst.Close()
+		_ = src.Close()
+	}()
+
+	buf := make([]byte, 4096)
+
+	for {
+		size, err := src.Read(buf)
+		if err != nil {
+			return
+		}
+
+		p.mu.Lock()
+		open := p.open
+		p.mu.Unlock()
+
+		<-open
+
+		_, err = dst.Write(buf[:size])
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (p *testProxy) hold() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.open = make(chan struct{})
+}
+
+func (p *testProxy) release() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	close(p.open)
+}
+
+func (p *testProxy) connect(ctx context.Context, t *testing.T) *tarantool.Connection {
+	t.Helper()
+
+	dialer := tarantool.NetDialer{ //nolint:exhaustruct
+		Address:  p.address,
+		User:     "client",
+		Password: "secret",
+	}
+
+	conn, err := tarantool.Connect(ctx, dialer, tarantool.Opts{}) //nolint:exhaustruct
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	return conn
 }
 
 //nolint:paralleltest // uses a short TTL + real time.Sleep; running in parallel races on shared TTL state.
