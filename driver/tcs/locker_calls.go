@@ -40,19 +40,30 @@ func putWithTTL(ctx context.Context, conn Client, path, value string, ttlSec int
 	return result[0].Revision, nil
 }
 
-func keepalivePath(ctx context.Context, conn Client, path string, ttlSec int) error {
+// keepalivePath gives the key at path the TTL anew and reports whether the key
+// is there: for an absent key the server returns ok = false and not an error.
+func keepalivePath(ctx context.Context, conn Client, path string, ttlSec int) (bool, error) {
 	req := tarantool.NewCallRequest("config.storage.keepalive").
 		Args([]any{path, ttlSec}).
 		Context(ctx)
 
-	var result []any
+	// Response shape: [ { data: { ok: true }, revision: N } ].
+	var result []struct {
+		Data struct {
+			OK *bool `msgpack:"ok"`
+		} `msgpack:"data"`
+	}
 
 	err := conn.Do(req).GetTyped(&result)
 	if err != nil {
-		return fmt.Errorf("tcs locker: keepalive %s: %w", path, err)
+		return false, fmt.Errorf("tcs locker: keepalive %s: %w", path, err)
 	}
 
-	return nil
+	if len(result) != 1 || result[0].Data.OK == nil {
+		return false, fmt.Errorf("tcs locker: keepalive %s: %w: no result", path, ErrUnexpectedResponse)
+	}
+
+	return *result[0].Data.OK, nil
 }
 
 // getPrefix returns entries under prefix. Response shape:

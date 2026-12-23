@@ -41,6 +41,23 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
   signers=0 verifiers=1 union=1`. Build now checks the size of the union of
   signers and verifiers, as documented, and applies the compact layout to the
   sides that have the signature.
+- driver/tcs: the holder of a lock now learns that it lost the lock.
+  - `Locker.Done` is closed when the key of the holder is gone: the answer
+    `ok = false` of `config.storage.keepalive` was ignored, so two holders could
+    have one lock for good.
+  - `Locker.Done` is closed before the TTL runs out on the server, also when the
+    server cannot be reached.
+  - `Locker.Done` is closed when the context passed to `NewLocker` ends, as in
+    the etcd driver.
+  - A renewal that fails is tried again within the TTL. One failure used to give
+    the lock up.
+  - A TTL of 1 or 2 seconds is renewed three times within the TTL, as any other.
+  - `Lock` and `TryLock` return `locker.ErrSessionExpired` instead of success if
+    their own key expired in the meantime, and acquire the lock anew after it
+    was lost.
+  - A waiting `Lock` no longer reads the queue in a busy loop, does not outlive
+    the context while the server does not answer, and leaves no key behind when
+    the answer to its write is lost.
 
 ## [v2.0.0] - 2026-08-17
 
