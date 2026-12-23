@@ -3,49 +3,44 @@ description: "Prepares test environment with Tarantool EE"
 
 inputs:
   sdk-version:
+    description: Tarantool EE SDK version including platform and architecture
     required: true
-    type: string
   sdk-build:
+    description: SDK build type
     required: false
-    type: string
     default: release
   sdk-gc:
+    description: SDK garbage collector mode
     required: false
-    type: string
     default: gc64
   sdk-download-token:
+    description: Credentials for download.tarantool.io
     required: true
-    type: string
 
 runs:
-  using: "composite"
+  using: composite
   steps:
-    - name: Cache Tarantool SDK
-      id: cache-sdk
-      uses: actions/cache@v6
-      with:
-        path: tarantool-enterprise
-        key: ${{ matrix.sdk-version }}
-
     - name: Download Tarantool SDK
-      run: |
-        ARCHIVE_NAME=tarantool-enterprise-sdk-${{ inputs.sdk-gc }}-${{ inputs.sdk-version }}.tar.gz
-        ARCHIVE_PATH=$(echo ${{ inputs.sdk-version }} | sed -rn \
-          's/^([0-9]+)\.([0-9]+)\.([0-9]+-){2}([a-z0-9]+-)?r[0-9]+\.([a-z]+)\.([a-z0-9_]+)$/${{ inputs.sdk-build }}\/\5\/\6\/\1\.\2/p')
-          curl -O -L \
-            https://${{ inputs.sdk-download-token }}@download.tarantool.io/enterprise/${ARCHIVE_PATH}/${ARCHIVE_NAME}
-          if [ $(stat -c%s "${ARCHIVE_NAME}") -eq 0 ]; then
-            echo "Failed to download Tarantool EE SDK: '${ARCHIVE_PATH}/${ARCHIVE_NAME}'"
-            exit 1
-          fi
-          tar -xzf ${ARCHIVE_NAME}
-          rm -f ${ARCHIVE_NAME}
-          source tarantool-enterprise/env.sh
       shell: bash
-
-    - name: Add SDK to PATH and set TARANTOOL_SDK_PATH variable
+      env:
+        SDK_VERSION: ${{ inputs.sdk-version }}
+        SDK_BUILD: ${{ inputs.sdk-build }}
+        SDK_GC: ${{ inputs.sdk-gc }}
+        SDK_DOWNLOAD_TOKEN: ${{ inputs.sdk-download-token }}
       run: |
-        SDK_PATH="$(realpath tarantool-enterprise)"
-        echo "${SDK_PATH}" >> ${GITHUB_PATH}
-        echo "TARANTOOL_SDK_PATH=${SDK_PATH}" >> ${GITHUB_ENV}
-      shell: bash
+        set -euo pipefail
+        : "${SDK_DOWNLOAD_TOKEN:?SDK download credentials are required}"
+        version='^([0-9]+[.][0-9]+)[.][0-9]+-[0-9]+-([a-z0-9]+-)?r[0-9]+'
+        platform='[.]([a-z]+)[.]([a-z0-9_]+)$'
+        if [[ ! $SDK_VERSION =~ $version$platform ]]; then
+          echo "Invalid SDK version: $SDK_VERSION" >&2
+          exit 1
+        fi
+        dir="$SDK_BUILD/${BASH_REMATCH[3]}/${BASH_REMATCH[4]}/${BASH_REMATCH[1]}"
+        archive="tarantool-enterprise-sdk-$SDK_GC-$SDK_VERSION.tar.gz"
+        printf 'url = "https://%s@download.tarantool.io/enterprise/%s/%s"\n' \
+          "$SDK_DOWNLOAD_TOKEN" "$dir" "$archive" | \
+          curl --config - --fail --location --proto '=https' --output "$RUNNER_TEMP/$archive"
+        unset SDK_DOWNLOAD_TOKEN
+        tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+        test -x "$RUNNER_TEMP/tarantool-enterprise/tarantool"
