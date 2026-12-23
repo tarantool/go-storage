@@ -50,7 +50,10 @@ type prefixedFactory struct {
 	inner  Factory
 }
 
-var _ Factory = (*prefixedFactory)(nil)
+var (
+	_ Factory      = (*prefixedFactory)(nil)
+	_ HolderReader = (*prefixedFactory)(nil)
+)
 
 func (p *prefixedFactory) NewLocker(ctx context.Context, name string, opts ...Option) (Locker, error) {
 	lock, err := p.inner.NewLocker(ctx, p.prefix+name, opts...)
@@ -59,4 +62,8 @@ func (p *prefixedFactory) NewLocker(ctx context.Context, name string, opts ...Op
 	}
 
 	return lock, nil
+}
+
+func (p *prefixedFactory) ReadHolder(ctx context.Context, name string) (Holder, bool, error) {
+	return ReadHolder(ctx, p.inner, p.prefix+name)
 }
