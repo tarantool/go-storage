@@ -44,6 +44,22 @@ type Config struct {
 	SSL SSLConfig
 	// DialTimeout is the timeout for establishing connections.
 	DialTimeout time.Duration
+	// LeaderWait makes a TCS storage of several instances work on while its
+	// leader changes. It is how long a transaction may wait for a leader; 15
+	// seconds cover an election with the default settings of Tarantool. Zero, the
+	// default, means not to wait: a transaction fails at once if there is no
+	// leader, or if the instance taken for one is not.
+	//
+	// With LeaderWait the leader is the writable instance of the latest election
+	// term that reaches the majority, so Endpoints should have all the instances
+	// of the storage. A transaction is sent again only if the storage has not
+	// carried it out for sure. If this is not known, the error is
+	// driver.ErrOutcomeUnknown, and if there was no leader in time, it is
+	// driver.ErrNotLeader. Watches and lockers move to the new leader.
+	//
+	// Connecting waits for a leader too, and fails if there is none. An etcd
+	// cluster finds its leader itself, and LeaderWait does nothing there.
+	LeaderWait time.Duration
 }
 
 func (c Config) dialTimeout() time.Duration {

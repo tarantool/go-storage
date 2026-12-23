@@ -193,6 +193,24 @@ stor, cleanup, err := connect.NewEtcdStorage(ctx, cfg)
 stor, cleanup, err := connect.NewTCSStorage(ctx, cfg)
 ```
 
+#### Waiting for a Leader of TCS
+
+Only the leader of a TCS takes writes. By default a transaction fails while the
+leader changes. With `LeaderWait` it waits for the new one:
+
+```go
+stor, cleanup, err := connect.NewTCSStorage(ctx, connect.Config{
+    Endpoints:  []string{"tcs-1:3301", "tcs-2:3301", "tcs-3:3301"}, // All the instances.
+    Username:   "client",
+    Password:   "secret",
+    LeaderWait: 15 * time.Second, // It covers an election with the default settings.
+})
+```
+
+A transaction is sent again only if it was not carried out for sure. If the
+leader was lost while it worked on a write, the error is
+`driver.ErrOutcomeUnknown`: read the storage before you repeat it.
+
 #### SSL/TLS Configuration
 
 ```go
