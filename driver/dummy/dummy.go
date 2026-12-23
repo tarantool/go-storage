@@ -31,7 +31,12 @@ type dummyStorage struct {
 	storage          map[string]kv.KeyValue
 	watchChanStorage map[string]watcherPrefix
 	modRevision      int64
-	mu               sync.RWMutex
+	// locks maps the names of the locks that are held to their holders,
+	// lockKeys has the keys of the fences, lockSeq makes the keys unique.
+	locks    map[string]heldLock
+	lockKeys map[string]kv.KeyValue
+	lockSeq  uint64
+	mu       sync.RWMutex
 }
 
 // Driver is an in-memory implementation of the storage driver interface.
@@ -52,6 +57,9 @@ func New() *Driver {
 			storage:          make(map[string]kv.KeyValue),
 			watchChanStorage: make(map[string]watcherPrefix),
 			modRevision:      1,
+			locks:            make(map[string]heldLock),
+			lockKeys:         make(map[string]kv.KeyValue),
+			lockSeq:          0,
 			mu:               sync.RWMutex{},
 		},
 		lockRegistry: &sync.Map{},
@@ -124,6 +132,17 @@ func (d *Driver) delete(key string) (kv.KeyValue, bool) {
 	return prevKv, ok
 }
 
+// lookup returns what a predicate on the key compares: the value stored at the
+// key, or the lock whose fence has the key.
+func (d *Driver) lookup(key string) (kv.KeyValue, bool) {
+	val, ok := d.data.storage[key]
+	if !ok {
+		val, ok = d.data.lockKeys[key]
+	}
+
+	return val, ok
+}
+
 func isPrefix(str string) bool {
 	return len(str) > 0 && str[len(str)-1] == '/'
 }
@@ -132,7 +151,7 @@ func isPrefix(str string) bool {
 // the current state of the storage.
 func (d *Driver) checkPredicates(predicates []predicate.Predicate) bool {
 	for _, pred := range predicates {
-		val, exists := d.data.storage[string(pred.Key())]
+		val, exists := d.lookup(string(pred.Key()))
 
 		switch pred.Target() {
 		case predicate.TargetVersion:

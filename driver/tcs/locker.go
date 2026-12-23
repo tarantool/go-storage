@@ -1,9 +1,11 @@
 package tcs
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -11,6 +13,7 @@ import (
 	"github.com/tarantool/go-tarantool/v3"
 
 	"github.com/tarantool/go-storage/v2/locker"
+	goPredicate "github.com/tarantool/go-storage/v2/predicate"
 )
 
 // ErrUnsupportedFeatures is returned by NewLocker when the TCS instance does
@@ -45,6 +48,7 @@ const (
 type tcsLocker struct {
 	conn   Client
 	name   string
+	value  string
 	ttlSec int
 	//nolint:containedctx // lifeCtx scopes the locker; cancellation aborts a blocking Lock.
 	lifeCtx context.Context
@@ -78,7 +82,11 @@ var closedDone = func() chan struct{} {
 	return ch
 }()
 
-var _ locker.Locker = (*tcsLocker)(nil)
+var (
+	_ locker.Locker       = (*tcsLocker)(nil)
+	_ locker.Fencer       = (*tcsLocker)(nil)
+	_ locker.HolderReader = (*Driver)(nil)
+)
 
 // NewLocker requires name to start with '/' and not end with '/' (e.g.
 // "/my/lock"). Cancel ctx to stop the keepalive goroutine: Done is closed at
@@ -116,9 +124,34 @@ func (d *Driver) NewLocker(ctx context.Context, name string, opts ...locker.Opti
 	return &tcsLocker{ //nolint:exhaustruct // mutable state fields are zero-initialized by design.
 		conn:    d.conn,
 		name:    name,
+		value:   string(options.Value),
 		ttlSec:  ttlSec,
 		lifeCtx: ctx,
 	}, nil
+}
+
+// ReadHolder implements locker.HolderReader. The holder is the key under
+// name + "/" with the smallest mod_revision, as for Lock.
+func (d *Driver) ReadHolder(ctx context.Context, name string) (locker.Holder, bool, error) {
+	err := locker.ValidateName(name)
+	if err != nil {
+		return locker.Holder{}, false, err //nolint:wrapcheck // ValidateName returns a complete, locker-prefixed error.
+	}
+
+	entries, err := getPrefix(ctx, d.conn, name+"/")
+	if err != nil {
+		return locker.Holder{}, false, fmt.Errorf("tcs locker: read holder of %s: %w", name, err)
+	}
+
+	if len(entries) == 0 {
+		return locker.Holder{Key: "", Value: nil}, false, nil
+	}
+
+	first := slices.MinFunc(entries, func(a, b lockEntry) int {
+		return cmp.Compare(a.ModRevision, b.ModRevision)
+	})
+
+	return locker.Holder{Key: first.Path, Value: []byte(first.Value)}, true, nil
 }
 
 func (l *tcsLocker) Lock(ctx context.Context) error {
@@ -186,6 +219,22 @@ func (l *tcsLocker) Key() string {
 	}
 
 	return l.lease.key
+}
+
+// Fence implements locker.Fencer. The key is of this acquisition alone and is
+// never written again, so it is there only while the lock is held.
+func (l *tcsLocker) Fence() (goPredicate.Predicate, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	switch {
+	case l.lease == nil:
+		return nil, locker.ErrLockReleased
+	case l.lease.ctx.Err() != nil:
+		return nil, locker.ErrSessionExpired
+	default:
+		return goPredicate.VersionNotEqual([]byte(l.lease.key), 0), nil
+	}
 }
 
 func (l *tcsLocker) ttl() time.Duration {
@@ -263,7 +312,7 @@ func (l *tcsLocker) takeTurn(ctx context.Context, lease *lockLease, wait bool) e
 
 	sent := time.Now()
 
-	myRev, err := putWithTTL(reqCtx, l.conn, lease.key, "", l.ttlSec)
+	myRev, err := putWithTTL(reqCtx, l.conn, lease.key, l.value, l.ttlSec)
 	if err != nil {
 		return l.reasonOr(ctx, lease, err)
 	}

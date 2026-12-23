@@ -73,7 +73,10 @@ type prefixed struct {
 	inner  Storage
 }
 
-var _ Storage = (*prefixed)(nil)
+var (
+	_ Storage             = (*prefixed)(nil)
+	_ locker.HolderReader = (*prefixed)(nil)
+)
 
 // Prefixer is implemented by storages that carry a key prefix applied by
 // [Prefixed]. The base storage does not implement it. Callers that want to
@@ -156,7 +159,33 @@ func (p *prefixed) NewLocker(ctx context.Context, name string, opts ...locker.Op
 		return nil, fmt.Errorf("new-locker: %w", err)
 	}
 
-	return lock, nil
+	return &prefixedLocker{Locker: lock, prefix: p.prefix}, nil
+}
+
+// ReadHolder scopes the lock name as NewLocker does. The key of the holder is
+// absolute, as that of locker.Locker.Key.
+func (p *prefixed) ReadHolder(ctx context.Context, name string) (locker.Holder, bool, error) {
+	return locker.ReadHolder(ctx, p.inner, string(p.prefix)+name) //nolint:wrapcheck // the inner Storage wraps it.
+}
+
+// prefixedLocker is a Locker whose fence is for the transactions of the
+// Prefixed wrapper: they put the prefix before the keys of all predicates, so
+// the key of the fence must come without it.
+type prefixedLocker struct {
+	locker.Locker
+
+	prefix []byte
+}
+
+var _ locker.Fencer = (*prefixedLocker)(nil)
+
+func (l *prefixedLocker) Fence() (predicate.Predicate, error) {
+	fence, err := locker.Fence(l.Locker)
+	if err != nil {
+		return nil, err //nolint:wrapcheck // these are the errors of the package locker.
+	}
+
+	return withKey(stripPrefix(l.prefix, fence.Key()), fence), nil
 }
 
 // LockerFactory returns a locker.Factory bound to this Prefixed wrapper so the
@@ -259,7 +288,11 @@ func rewriteOperation(prefix []byte, oper operation.Operation) operation.Operati
 }
 
 func rewritePredicate(prefix []byte, pred predicate.Predicate) predicate.Predicate {
-	newKey := concatKey(prefix, pred.Key())
+	return withKey(concatKey(prefix, pred.Key()), pred)
+}
+
+// withKey returns the same condition for newKey.
+func withKey(newKey []byte, pred predicate.Predicate) predicate.Predicate {
 	predOp := pred.Operation()
 	target := pred.Target()
 	val := pred.Value()

@@ -2,6 +2,7 @@
 package locker
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -53,6 +54,8 @@ func ValidateName(name string) error {
 // Locker is a no-op that returns nil. Unlock on a never-locked or
 // already-released Locker returns ErrLockReleased; implementations never panic
 // and never delete a foreign key.
+//
+// See Fence for writes that go through only while the lock is held.
 type Locker interface {
 	Lock(ctx context.Context) error
 	TryLock(ctx context.Context) error
@@ -98,6 +101,8 @@ type Options struct {
 	// TTL bounds how long the backend will hold the lock without a renewal.
 	// A zero value means no TTL.
 	TTL time.Duration
+	// Value is written to the key of the lock and says who holds it.
+	Value []byte
 }
 
 type Option func(*Options)
@@ -108,9 +113,22 @@ func WithTTL(d time.Duration) Option {
 	}
 }
 
+// WithValue writes the value to the key of the lock, so that others can ask by
+// ReadHolder who holds it: a host name, a process, the time of the start. The
+// value is there from the first moment and does not change. All who may read the
+// storage can read it, so it must hold no secret, and it proves nothing.
+func WithValue(value []byte) Option {
+	value = bytes.Clone(value)
+
+	return func(o *Options) {
+		o.Value = value
+	}
+}
+
 func ApplyOptions(opts []Option) Options {
 	out := Options{
-		TTL: DefaultTTL,
+		TTL:   DefaultTTL,
+		Value: nil,
 	}
 	for _, fn := range opts {
 		fn(&out)

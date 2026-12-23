@@ -66,7 +66,10 @@ type storage struct {
 	driver driver.Driver // Underlying storage driver.
 }
 
-var _ Storage = (*storage)(nil)
+var (
+	_ Storage             = (*storage)(nil)
+	_ locker.HolderReader = (*storage)(nil)
+)
 
 // Watch implements the Storage interface for watching key changes.
 func (s storage) Watch(ctx context.Context, key []byte) <-chan watch.Event {
@@ -171,6 +174,17 @@ func (s storage) NewLocker(ctx context.Context, name string, opts ...locker.Opti
 	}
 
 	return lock, nil
+}
+
+// ReadHolder implements locker.HolderReader if the driver does, and returns
+// locker.ErrUnsupported otherwise.
+func (s storage) ReadHolder(ctx context.Context, name string) (locker.Holder, bool, error) {
+	holder, held, err := locker.ReadHolder(ctx, s.driver, name)
+	if err != nil {
+		return locker.Holder{}, false, fmt.Errorf("read-holder: %w", err)
+	}
+
+	return holder, held, nil
 }
 
 // LockerFactory implements the Storage interface for locker-factory creation.
