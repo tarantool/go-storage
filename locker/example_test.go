@@ -8,6 +8,7 @@ import (
 	storage "github.com/tarantool/go-storage/v2"
 	"github.com/tarantool/go-storage/v2/driver/dummy"
 	"github.com/tarantool/go-storage/v2/locker"
+	"github.com/tarantool/go-storage/v2/operation"
 )
 
 // Example shows the basic Lock/Unlock cycle of a locker obtained through
@@ -57,6 +58,93 @@ func ExampleDo() {
 
 	// Output:
 	// work under lock
+}
+
+// ExampleReadHolder shows how a holder says who it is by WithValue, and how
+// others ask for it without taking the lock.
+func ExampleReadHolder() {
+	ctx := context.Background()
+	stor := storage.NewStorage(dummy.New())
+
+	lock, err := stor.NewLocker(ctx, "/locks/leader", locker.WithValue([]byte("host-1")))
+	if err != nil {
+		log.Fatalf("new-locker: %v", err)
+	}
+
+	err = lock.Lock(ctx)
+	if err != nil {
+		log.Fatalf("lock: %v", err)
+	}
+
+	holder, held, err := locker.ReadHolder(ctx, stor, "/locks/leader")
+	if err != nil {
+		log.Fatalf("read-holder: %v", err)
+	}
+
+	fmt.Printf("held: %v, by: %s\n", held, holder.Value)
+
+	err = lock.Unlock(ctx)
+	if err != nil {
+		log.Fatalf("unlock: %v", err)
+	}
+
+	_, held, err = locker.ReadHolder(ctx, stor, "/locks/leader")
+	if err != nil {
+		log.Fatalf("read-holder: %v", err)
+	}
+
+	fmt.Println("held:", held)
+
+	// Output:
+	// held: true, by: host-1
+	// held: false
+}
+
+// ExampleFence shows a write that the storage carries out only while the lock
+// is held: a holder that lost the lock and does not know it yet changes nothing.
+func ExampleFence() {
+	ctx := context.Background()
+	stor := storage.NewStorage(dummy.New())
+
+	lock, err := stor.NewLocker(ctx, "/locks/leader")
+	if err != nil {
+		log.Fatalf("new-locker: %v", err)
+	}
+
+	err = lock.Lock(ctx)
+	if err != nil {
+		log.Fatalf("lock: %v", err)
+	}
+
+	fence, err := locker.Fence(lock)
+	if err != nil {
+		log.Fatalf("fence: %v", err)
+	}
+
+	write := func(value string) {
+		resp, err := stor.Tx(ctx).
+			If(fence).
+			Then(operation.Put([]byte("/state"), []byte(value))).
+			Commit()
+		if err != nil {
+			log.Fatalf("commit: %v", err)
+		}
+
+		fmt.Printf("%s: %v\n", value, resp.Succeeded)
+	}
+
+	write("written under the lock")
+
+	err = lock.Unlock(ctx)
+	if err != nil {
+		log.Fatalf("unlock: %v", err)
+	}
+
+	write("written too late")
+
+	// Output:
+	// written under the lock: true
+	// written too late: false
 }
 
 // ExamplePrefixed shows how locker.Prefixed lets two subcomponents share a

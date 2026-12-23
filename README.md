@@ -300,6 +300,40 @@ if err != nil {
 }
 ```
 
+`locker.WithValue(value)` writes to the key of the lock who holds it, and
+`locker.ReadHolder(ctx, stor, name)` reads that without taking the lock.
+
+A holder that was paused, or cut off from the storage, may go on for a moment
+after another one got the lock. `locker.Fence(lock)` returns a predicate that
+makes the storage check the lock in the transaction of the write:
+
+```go
+lock, err := stor.NewLocker(ctx, "/locks/leader", locker.WithValue([]byte("host-1")))
+if err != nil {
+    log.Fatal(err)
+}
+
+err = lock.Lock(ctx)
+if err != nil {
+    log.Fatal(err)
+}
+
+fence, err := locker.Fence(lock)
+if err != nil {
+    log.Fatal(err)
+}
+
+// Succeeded is false if the lock is gone, and nothing is written then.
+resp, err := stor.Tx(ctx).
+    If(fence).
+    Then(operation.Put([]byte("/state"), []byte("new"))).
+    Commit()
+```
+
+The fence protects the writes that have it, in the storage of the lock. It does
+not protect other storages, files and calls of services: there the holder has to
+stop when `Done` is closed.
+
 #### Data Integrity (`Codec`, `Store`, `Tx`)
 
 The [`integrity`](https://pkg.go.dev/github.com/tarantool/go-storage/v2/integrity)

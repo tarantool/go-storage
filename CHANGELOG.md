@@ -18,6 +18,16 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
   `KeyFile`, `Ciphers`, `Password` and `PasswordFile` are passed to both
   backends. The pure-Go backend supports TLS 1.2 only and reads encrypted private
   keys in PKCS#8 format only.
+- locker: `WithValue` writes to the key of a lock who holds it, and `ReadHolder`
+  reads the holder of a lock without taking it. The keys stay as they were, so
+  the former versions of the library may use the same lock.
+- locker: `Fence` returns the predicate by which a transaction goes through only
+  while the lock is held. It works with the lockers of all the drivers and of
+  `storage.Prefixed`.
+- locker: the optional interfaces `HolderReader` and `Fencer` stand behind
+  `ReadHolder` and `Fence`. `Locker`, `Factory`, `driver.Driver` and `Storage`
+  are unchanged; for an implementation without the optional interfaces the
+  functions return `ErrUnsupported`.
 
 ### Changed
 
