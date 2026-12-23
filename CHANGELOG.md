@@ -68,6 +68,9 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
   - A waiting `Lock` no longer reads the queue in a busy loop, does not outlive
     the context while the server does not answer, and leaves no key behind when
     the answer to its write is lost.
+- driver/etcd: a `Lock` or `TryLock` that was canceled no longer keeps the others
+  from the lock. If its request had reached the server, the key stayed in the
+  queue for as long as the process lived.
 
 ## [v2.0.0] - 2026-08-17
 
