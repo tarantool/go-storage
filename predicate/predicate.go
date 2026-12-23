@@ -1,5 +1,11 @@
 // Package predicate provides types and interfaces for conditional operations.
 // It defines predicate logic used in transactional conditional execution.
+//
+// A predicate on a key that does not exist is not an error. The version of such
+// a key is 0, so VersionEqual(key, 5) is false, while VersionNotEqual(key, 5) and
+// VersionLess(key, 5) are true. Its value is equal to nothing and is not
+// different from anything either: both ValueEqual and ValueNotEqual are false.
+// All the drivers follow these rules.
 package predicate
 
 // Predicate represents a condition used for conditional operations.
@@ -57,6 +63,8 @@ func normalizeValue(value any) any {
 }
 
 // ValueNotEqual creates a predicate that checks if a key's value is not equal to the specified value.
+//
+// Note: it is false for a key that does not exist.
 func ValueNotEqual(key []byte, value any) Predicate {
 	return &predicate{
 		key:    key,

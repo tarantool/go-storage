@@ -5,6 +5,7 @@ import (
 
 	"github.com/vmihailenco/msgpack/v5"
 
+	"github.com/tarantool/go-storage/v2/internal/condition"
 	goPredicate "github.com/tarantool/go-storage/v2/predicate"
 )
 
@@ -62,23 +63,6 @@ const (
 	tcsTargetCount = "count"
 )
 
-// isVersionAgainstZero reports whether the (target, op, value) triple
-// matches the etcd "key absent / key present" — version == 0 or
-// version != 0 — that TCS expresses via the count target.
-func isVersionAgainstZero(target goPredicate.Target, op goPredicate.Op, value any) bool {
-	if target != goPredicate.TargetVersion {
-		return false
-	}
-
-	if op != goPredicate.OpEqual && op != goPredicate.OpNotEqual {
-		return false
-	}
-
-	v, ok := value.(int64)
-
-	return ok && v == 0
-}
-
 // EncodeMsgpack writes the predicate in TCS wire format.
 //
 // Quirk: TCS errors when a `mod_revision` predicate references a key that
@@ -89,7 +73,8 @@ func isVersionAgainstZero(target goPredicate.Target, op goPredicate.Op, value an
 // (target == "count", same op, same value 0). The Predicate value returned
 // by predicate.VersionEqual / predicate.VersionNotEqual is unchanged; only
 // the wire bytes differ. This mirrors the rewrite TCS's server-side etcd
-// shim performs for `MOD == 0` and `MOD != 0`.
+// shim performs for `MOD == 0` and `MOD != 0`. The other predicates on an
+// absent key are handled by Execute, see executeWithAbsentKeys.
 func (p predicate) EncodeMsgpack(encoder *msgpack.Encoder) error {
 	op, ok := getOperator(p.Operation()) //nolint:varnamelen
 	if !ok {
@@ -102,7 +87,7 @@ func (p predicate) EncodeMsgpack(encoder *msgpack.Encoder) error {
 	}
 
 	value := p.Value()
-	if isVersionAgainstZero(p.Target(), p.Operation(), value) {
+	if condition.IsPresence(p.Predicate) {
 		target = tcsTargetCount
 	}
 
