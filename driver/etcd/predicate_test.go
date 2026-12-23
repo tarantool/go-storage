@@ -90,6 +90,32 @@ func TestPredicateToCmp(t *testing.T) {
 					cmp.TargetUnion.(*etcdserverpb.Compare_ModRevision).ModRevision) //nolint:forcetypeassert
 			},
 		},
+		{
+			name:      "nothing is under the prefix",
+			predicate: predicate.VersionEqual([]byte("/test/"), int64(0)),
+			checkerFunc: func(cmp etcd.Cmp) {
+				assert.Equal(t, etcdserverpb.Compare_MOD, cmp.Target)
+				assert.Equal(t, etcdserverpb.Compare_EQUAL, cmp.Result)
+				assert.Equal(t, []byte("/test/"), cmp.KeyBytes())
+				assert.Equal(t, []byte("/test0"), cmp.RangeEnd)
+			},
+		},
+		{
+			name:      "something is under the prefix",
+			predicate: predicate.VersionNotEqual([]byte("/test/"), int64(0)),
+			checkerFunc: func(cmp etcd.Cmp) {
+				assert.Equal(t, etcdserverpb.Compare_NOT_EQUAL, cmp.Result)
+				assert.Equal(t, []byte("/test0"), cmp.RangeEnd)
+			},
+		},
+		{
+			name:      "another version of a prefix",
+			predicate: predicate.VersionNotEqual([]byte("/test/"), int64(5)),
+			checkerFunc: func(cmp etcd.Cmp) {
+				assert.Equal(t, []byte("/test/"), cmp.KeyBytes())
+				assert.Empty(t, cmp.RangeEnd)
+			},
+		},
 	}
 
 	for _, tt := range tests {

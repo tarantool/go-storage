@@ -5,6 +5,7 @@ import (
 
 	etcd "go.etcd.io/etcd/client/v3"
 
+	"github.com/tarantool/go-storage/v2/internal/condition"
 	"github.com/tarantool/go-storage/v2/predicate"
 )
 
@@ -65,11 +66,19 @@ func versionPredicateToCmp(pred predicate.Predicate) (etcd.Cmp, error) {
 		return etcd.Cmp{}, errVersionPredicateRequiresInt
 	}
 
+	target := etcd.ModRevision(key)
+	if condition.IsPrefix(pred) && condition.IsPresence(pred) {
+		// Etcd compares each key of a range, and 0 if there are none. The
+		// revision of a key that exists is never 0, so the comparison with 0 is
+		// about whether there is any.
+		target = target.WithPrefix()
+	}
+
 	switch pred.Operation() {
 	case predicate.OpEqual:
-		return etcd.Compare(etcd.ModRevision(key), "=", version), nil
+		return etcd.Compare(target, "=", version), nil
 	case predicate.OpNotEqual:
-		return etcd.Compare(etcd.ModRevision(key), "!=", version), nil
+		return etcd.Compare(target, "!=", version), nil
 	case predicate.OpGreater:
 		return etcd.Compare(etcd.ModRevision(key), ">", version), nil
 	case predicate.OpLess:

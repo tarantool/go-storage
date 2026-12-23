@@ -153,7 +153,9 @@ func isPrefix(str string) bool {
 func (d *Driver) checkPredicates(predicates []predicate.Predicate) bool {
 	for _, pred := range predicates {
 		var values []kv.KeyValue
-		if val, ok := d.lookup(string(pred.Key())); ok {
+		if condition.IsPrefix(pred) && condition.IsPresence(pred) {
+			values = d.getAllByPrefix(string(pred.Key()))
+		} else if val, ok := d.lookup(string(pred.Key())); ok {
 			values = []kv.KeyValue{val}
 		}
 
