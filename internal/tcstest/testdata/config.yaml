@@ -1,0 +1,52 @@
+credentials:
+  users:
+    replicator:
+      password: "topsecret"
+      roles: [replication]
+    admin:
+      password: "secret"
+      roles: [super]
+    client:
+      password: "secret"
+      privileges: &privileges
+        - permissions: [execute]
+          universe: true
+        - permissions: [read, write]
+          spaces: [config_storage, config_storage_meta]
+    caller:
+      password: "secret"
+      privileges:
+        - permissions: [execute]
+          universe: true
+    nobody:
+      password: "secret"
+
+iproto:
+  advertise:
+    peer:
+      login: replicator
+
+# Short times, as the tests wait for elections.
+replication:
+  failover: election
+  timeout: 0.25
+  election_timeout: 1
+
+database:
+  use_mvcc_engine: true
+
+groups:
+  group-001:
+    replicasets:
+      replicaset-001:
+        roles: [config.storage]
+        roles_cfg:
+          config_storage:
+            status_check_interval: 0.25
+        instances:
+{{- range .Instances}}
+          {{.Name}}:
+            iproto:
+              listen:
+                - uri: "{{.Address}}"
+{{- end}}
