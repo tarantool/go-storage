@@ -51,6 +51,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
   `VersionEqual(key, 0)` and `VersionLess(key, n)` are true, and
   `VersionNotEqual(key, 0)` and `ValueNotEqual` are false. They were the other
   way round.
+- driver/etcd, driver/dummy: `VersionEqual(prefix, 0)` and
+  `VersionNotEqual(prefix, 0)`, where the prefix ends with `/`, tell whether
+  anything is under the prefix, as they do in TCS. They looked for a key named
+  `prefix`, so "nothing is there" was true although there were keys.
 
 ## [v2.0.0] - 2026-08-17
 

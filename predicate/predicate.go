@@ -6,6 +6,12 @@
 // VersionLess(key, 5) are true. Its value is equal to nothing and is not
 // different from anything either: both ValueEqual and ValueNotEqual are false.
 // All the drivers follow these rules.
+//
+// A key that ends with "/" is a prefix here, as it is for operations, and there
+// are two predicates for it: VersionEqual(prefix, 0) is true if nothing is under
+// the prefix, and VersionNotEqual(prefix, 0) if anything is. The other predicates
+// have no meaning for a prefix and are not to be used: TCS refuses them, and etcd
+// looks for a key of this very name.
 package predicate
 
 // Predicate represents a condition used for conditional operations.
