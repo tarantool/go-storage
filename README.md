@@ -268,6 +268,10 @@ The `predicate` package provides value and version comparisons:
 - `ValueEqual`, `ValueNotEqual`
 - `VersionEqual`, `VersionNotEqual`, `VersionGreater`, `VersionLess`
 
+A key that does not exist has the version 0, and both value predicates are false
+for it. So a compare-and-swap that lost against a deletion ends with
+`Succeeded == false`, not with an error.
+
 #### Watch
 The `watch` package delivers real‑time change events. Watch can be set on a
 single key or a prefix.

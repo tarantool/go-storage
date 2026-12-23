@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/tarantool/go-storage/v2/internal/condition"
 	"github.com/tarantool/go-storage/v2/kv"
 	"github.com/tarantool/go-storage/v2/operation"
 	"github.com/tarantool/go-storage/v2/predicate"
@@ -132,60 +133,14 @@ func isPrefix(str string) bool {
 // the current state of the storage.
 func (d *Driver) checkPredicates(predicates []predicate.Predicate) bool {
 	for _, pred := range predicates {
-		val, exists := d.data.storage[string(pred.Key())]
+		var values []kv.KeyValue
+		if val, ok := d.get(string(pred.Key())); ok {
+			values = []kv.KeyValue{val}
+		}
 
-		switch pred.Target() {
-		case predicate.TargetVersion:
-			version, ok := pred.Value().(int64)
-			if !ok {
-				return false
-			}
-
-			switch pred.Operation() {
-			case predicate.OpEqual:
-				if !exists || val.ModRevision != version {
-					return false
-				}
-			case predicate.OpNotEqual:
-				if exists && val.ModRevision == version {
-					return false
-				}
-			case predicate.OpGreater:
-				if !exists || val.ModRevision <= version {
-					return false
-				}
-			case predicate.OpLess:
-				if !exists || val.ModRevision >= version {
-					return false
-				}
-			default:
-				return false
-			}
-		case predicate.TargetValue:
-			var value []byte
-
-			switch v := pred.Value().(type) {
-			case []byte:
-				value = v
-			case string:
-				value = []byte(v)
-			default:
-				return false
-			}
-
-			switch pred.Operation() { //nolint:exhaustive
-			case predicate.OpEqual:
-				if !exists || !bytes.Equal(val.Value, value) {
-					return false
-				}
-			case predicate.OpNotEqual:
-				if exists && bytes.Equal(val.Value, value) {
-					return false
-				}
-			default:
-				return false
-			}
-		default:
+		// A predicate that is not supported counts as a false one.
+		holds, err := condition.Holds(pred, values)
+		if err != nil || !holds {
 			return false
 		}
 	}
