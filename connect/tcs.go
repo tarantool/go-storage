@@ -11,6 +11,7 @@ import (
 
 	tcsdriver "github.com/tarantool/go-storage/v2/driver/tcs"
 	tarantoolkind "github.com/tarantool/go-storage/v2/internal/errkind/tarantool"
+	"github.com/tarantool/go-storage/v2/internal/tcsleader"
 )
 
 func createTCSConnection(ctx context.Context, cfg Config) (tcsdriver.Client, CleanupFunc, error) {
@@ -36,6 +37,10 @@ func createTCSConnection(ctx context.Context, cfg Config) (tcsdriver.Client, Cle
 		})
 	}
 
+	if cfg.LeaderWait > 0 {
+		return createTCSLeaderConnection(ctx, cfg, instances)
+	}
+
 	// Probe the connections to ensure that we have at least one working connection.
 	//
 	// Go-tarantool pool doesn't return connection failures, just logs it.
@@ -54,6 +59,29 @@ func createTCSConnection(ctx context.Context, cfg Config) (tcsdriver.Client, Cle
 	wrapper := pool.NewConnectorAdapter(conn, pool.ModeRW)
 
 	return wrapper, func() { _ = wrapper.Close() }, nil
+}
+
+// createTCSLeaderConnection connects to the instances with a client that follows
+// the leader.
+func createTCSLeaderConnection(
+	ctx context.Context,
+	cfg Config,
+	instances []pool.Instance,
+) (tcsdriver.Client, CleanupFunc, error) {
+	members := make([]tcsleader.Instance, 0, len(instances))
+	for idx, instance := range instances {
+		members = append(members, tcsleader.Instance{Name: cfg.Endpoints[idx], Dialer: instance.Dialer})
+	}
+
+	client, err := tcsleader.New(ctx, members, tcsleader.Options{
+		Wait:          cfg.LeaderWait,
+		AnswerTimeout: cfg.dialTimeout(),
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: failed to connect to %v: %w", errFailedTarantool, cfg.Endpoints, err)
+	}
+
+	return client, func() { _ = client.Close() }, nil
 }
 
 func probeTCSEndpoints(ctx context.Context, cfg Config, instances []pool.Instance) error {

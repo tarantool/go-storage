@@ -34,6 +34,11 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
   carried out, the last one that a transaction with a write may have been. The
   error of the storage is still in the chain, and the text of the kind is added
   to its text. `connect` tells `ErrUnauthenticated` too.
+- connect: `Config.LeaderWait` makes a TCS storage of several instances work on
+  while its leader changes. A transaction waits for a leader for this time, and is
+  sent again only if the storage has not carried it out for sure; otherwise the
+  error is `driver.ErrOutcomeUnknown`. Watches and lockers move to the new leader.
+  It is off by default.
 
 ### Changed
 

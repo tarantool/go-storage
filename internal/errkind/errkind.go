@@ -12,8 +12,15 @@ import (
 // Mark adds the kind to the error, if there is one. The native error stays in
 // the chain. The parameter writes says whether the request that has failed was
 // sent and could change the storage: if not, its outcome is no question.
+//
+// An error with ErrNotLeader stays as it is. It comes from a client that has not
+// found a leader, and what is under it is only the reason.
 func Mark(kind, err error, writes bool) error {
-	if kind == nil || !writes && errors.Is(kind, driver.ErrOutcomeUnknown) {
+	if kind == nil || errors.Is(err, driver.ErrNotLeader) {
+		return err
+	}
+
+	if !writes && errors.Is(kind, driver.ErrOutcomeUnknown) {
 		return err
 	}
 
