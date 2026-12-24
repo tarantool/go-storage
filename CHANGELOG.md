@@ -71,6 +71,16 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 - driver/etcd: a `Lock` or `TryLock` that was canceled no longer keeps the others
   from the lock. If its request had reached the server, the key stayed in the
   queue for as long as the process lived.
+- driver/tcs: a predicate on a key that does not exist is true or false, as it is
+  in etcd, and no longer fails the whole transaction with `record must exist to
+  use mod_revision` or `record must exist to use value`. The driver repeats a
+  transaction refused with this error in a form that TCS takes: the predicates
+  and the operations still belong to one moment, and the operations are carried
+  out once. It takes two more requests, and only for such a transaction.
+- driver/dummy: the predicates on a key that does not exist follow etcd:
+  `VersionEqual(key, 0)` and `VersionLess(key, n)` are true, and
+  `VersionNotEqual(key, 0)` and `ValueNotEqual` are false. They were the other
+  way round.
 
 ## [v2.0.0] - 2026-08-17
 

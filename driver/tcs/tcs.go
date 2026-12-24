@@ -49,27 +49,24 @@ func New(client Client) *Driver {
 
 // Execute executes a transactional operation with conditional logic.
 // It processes predicates to determine whether to execute thenOps or elseOps.
+//
+// TCS refuses a transaction with a predicate on the version or the value of a
+// key that does not exist, while in etcd such a predicate is just true or false.
+// Execute answers as etcd does: it repeats the refused transaction in a form
+// that TCS takes. The answer and the operations are still of one moment and are
+// carried out once, but such a call takes three requests or more.
 func (d *Driver) Execute(
 	ctx context.Context,
 	predicates []goPredicate.Predicate,
 	thenOps []goOperation.Operation,
 	elseOps []goOperation.Operation,
 ) (tx.Response, error) {
-	txnArg := newTxnRequest(predicates, thenOps, elseOps)
-
-	req := tarantool.NewCallRequest("config.storage.txn").
-		Args([]any{txnArg}).Context(ctx)
-
-	var result []txnResponse
-
-	switch err := d.conn.Do(req).GetTyped(&result); {
-	case err != nil:
-		return tx.Response{}, fmt.Errorf("failed to execute transaction: %w", err)
-	case len(result) != 1:
-		return tx.Response{}, fmt.Errorf("%w: expected 1 response, got %d", ErrUnexpectedResponse, len(result))
+	response, err := d.executeOnce(ctx, predicates, thenOps, elseOps)
+	if isAbsentKeyRefusal(err) {
+		return d.executeWithAbsentKeys(ctx, predicates, thenOps, elseOps)
 	}
 
-	return result[0].asTxnResponse(), nil
+	return response, err
 }
 
 // Watch monitors changes to a specific key and returns a stream of events.
@@ -110,4 +107,28 @@ func (d *Driver) Watch(ctx context.Context, key []byte) (<-chan watch.Event, fun
 	}()
 
 	return rvChan, func() { isStoppedOnce.Do(func() { close(isStopped) }) }, nil
+}
+
+// executeOnce sends one transaction to TCS and returns its answer as it is.
+func (d *Driver) executeOnce(
+	ctx context.Context,
+	predicates []goPredicate.Predicate,
+	thenOps []goOperation.Operation,
+	elseOps []goOperation.Operation,
+) (tx.Response, error) {
+	txnArg := newTxnRequest(predicates, thenOps, elseOps)
+
+	req := tarantool.NewCallRequest("config.storage.txn").
+		Args([]any{txnArg}).Context(ctx)
+
+	var result []txnResponse
+
+	switch err := d.conn.Do(req).GetTyped(&result); {
+	case err != nil:
+		return tx.Response{}, fmt.Errorf("failed to execute transaction: %w", err)
+	case len(result) != 1:
+		return tx.Response{}, fmt.Errorf("%w: expected 1 response, got %d", ErrUnexpectedResponse, len(result))
+	}
+
+	return result[0].asTxnResponse(), nil
 }

@@ -713,7 +713,7 @@ func TestDummyDriver_ValueNotEqual_NonExistentKey(t *testing.T) {
 		operation.Put(key, []byte("created")),
 	}, nil)
 	require.NoError(t, err)
-	assert.True(t, resp.Succeeded, "ValueNotEqual on missing key should succeed")
+	assert.False(t, resp.Succeeded, "ValueNotEqual on missing key should fail, as it does in etcd")
 }
 
 func TestDummyDriver_TxAtomicity_Revision(t *testing.T) {
