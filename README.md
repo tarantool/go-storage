@@ -272,6 +272,10 @@ A key that does not exist has the version 0, and both value predicates are false
 for it. So a compare-and-swap that lost against a deletion ends with
 `Succeeded == false`, not with an error.
 
+For a prefix, a key that ends with `/`, there are two predicates:
+`VersionEqual(prefix, 0)` is true if nothing is under it, and
+`VersionNotEqual(prefix, 0)` if anything is.
+
 #### Watch
 The `watch` package delivers real‑time change events. Watch can be set on a
 single key or a prefix.

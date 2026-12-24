@@ -325,6 +325,64 @@ func TestPredicates_AbsentAndPresentKeys(t *testing.T) {
 	}
 }
 
+// TestPredicates_Prefix checks the only question that can be asked about a
+// prefix: whether there is anything under it.
+func TestPredicates_Prefix(t *testing.T) {
+	var (
+		prefix = []byte("/dir/")
+		root   = []byte("/")
+		empty  = []byte("/empty/")
+	)
+
+	tests := []struct {
+		name     string
+		keys     []string
+		preds    []predicate.Predicate
+		expected bool
+	}{
+		{"nothing is there", nil, []predicate.Predicate{predicate.VersionEqual(prefix, 0)}, true},
+		{"nothing is there, asked for something", nil, []predicate.Predicate{
+			predicate.VersionNotEqual(prefix, 0),
+		}, false},
+		{"one key", []string{"/dir/a"}, []predicate.Predicate{predicate.VersionEqual(prefix, 0)}, false},
+		{"one key, asked for something", []string{"/dir/a"}, []predicate.Predicate{
+			predicate.VersionNotEqual(prefix, 0),
+		}, true},
+		{"two keys", []string{"/dir/a", "/dir/b/c"}, []predicate.Predicate{predicate.VersionEqual(prefix, 0)}, false},
+		{"two keys, asked for something", []string{"/dir/a", "/dir/b/c"}, []predicate.Predicate{
+			predicate.VersionNotEqual(prefix, 0),
+		}, true},
+		{"the neighbours do not count", []string{"/dir", "/dir-2/a", "/di/r"}, []predicate.Predicate{
+			predicate.VersionEqual(prefix, 0),
+		}, true},
+		{"the root", nil, []predicate.Predicate{predicate.VersionNotEqual(root, 0)}, true},
+		{"with an absent key, true", []string{"/dir/a", "/dir/b"}, []predicate.Predicate{
+			predicate.VersionNotEqual(prefix, 0), predicate.VersionEqual(empty, 0),
+			predicate.VersionNotEqual([]byte("/absent"), 5),
+		}, true},
+		{"with an absent key, false", []string{"/dir/a", "/dir/b"}, []predicate.Predicate{
+			predicate.VersionEqual(prefix, 0), predicate.VersionNotEqual([]byte("/absent"), 5),
+		}, false},
+		{"with an absent key, nothing is there", nil, []predicate.Predicate{
+			predicate.VersionNotEqual(prefix, 0), predicate.VersionNotEqual([]byte("/absent"), 5),
+		}, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			forEachDriver(t, func(ctx context.Context, t *testing.T, stor storage.Storage) {
+				t.Helper()
+
+				if len(tt.keys) > 0 {
+					put(ctx, t, stor, tt.keys...)
+				}
+
+				checkBranch(ctx, t, stor, tt.expected, tt.preds...)
+			})
+		})
+	}
+}
+
 // TestPredicates_LostToDeletion is the usual end of a compare-and-swap that lost
 // against a deletion.
 func TestPredicates_LostToDeletion(t *testing.T) {
