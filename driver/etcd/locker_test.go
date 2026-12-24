@@ -241,13 +241,10 @@ func TestLocker_CtxCancellation_AbortsLock(t *testing.T) {
 	lockB, err := driverB.NewLocker(ctx, lockName)
 	require.NoError(t, err)
 
-	start := time.Now()
-
-	err = lockB.Lock(callCtx)
-	elapsed := time.Since(start)
-
-	require.Error(t, err)
-	assert.Less(t, elapsed, 2*time.Second)
+	// A holds the lock until B returns, so only the context of the call can end
+	// it. How soon says nothing: the cleanup asks the server, which may be slow.
+	require.ErrorIs(t, lockB.Lock(callCtx), context.DeadlineExceeded)
+	require.NoError(t, ctx.Err())
 
 	require.NoError(t, lockA.Unlock(ctx))
 
@@ -334,4 +331,99 @@ func TestLocker_NewLockerWithoutLockSupport_ReturnsErrUnsupported(t *testing.T) 
 	lock, err := driver.NewLocker(t.Context(), testLockName(t))
 	assert.Nil(t, lock)
 	require.ErrorIs(t, err, locker.ErrUnsupported)
+}
+
+// lostAnswers is a KV whose transactions are carried out, while the caller is
+// canceled before the answer comes.
+type lostAnswers struct {
+	etcdclient.KV
+
+	cancel context.CancelFunc
+}
+
+func (kv lostAnswers) Txn(ctx context.Context) etcdclient.Txn {
+	return lostTxn{Txn: kv.KV.Txn(context.WithoutCancel(ctx)), cancel: kv.cancel}
+}
+
+type lostTxn struct {
+	etcdclient.Txn
+
+	cancel context.CancelFunc
+}
+
+func (txn lostTxn) If(cs ...etcdclient.Cmp) etcdclient.Txn {
+	txn.Txn = txn.Txn.If(cs...)
+
+	return txn
+}
+
+func (txn lostTxn) Then(ops ...etcdclient.Op) etcdclient.Txn {
+	txn.Txn = txn.Txn.Then(ops...)
+
+	return txn
+}
+
+func (txn lostTxn) Else(ops ...etcdclient.Op) etcdclient.Txn {
+	txn.Txn = txn.Txn.Else(ops...)
+
+	return txn
+}
+
+func (txn lostTxn) Commit() (*etcdclient.TxnResponse, error) {
+	_, err := txn.Txn.Commit()
+	if err != nil {
+		return nil, err
+	}
+
+	txn.cancel()
+
+	return nil, context.Canceled
+}
+
+// TestLocker_LostAnswer_LeavesNoKey cancels a Lock whose request has reached
+// the server. The locker does not know that its key is there, and nobody else
+// got the lock while its session lived.
+func TestLocker_LostAnswer_LeavesNoKey(t *testing.T) {
+	acquire := map[string]func(locker.Locker, context.Context) error{
+		"Lock":    locker.Locker.Lock,
+		"TryLock": locker.Locker.TryLock,
+	}
+
+	for name, lock := range acquire {
+		for _, opts := range [][]locker.Option{nil, {locker.WithValue([]byte("host-1"))}} {
+			t.Run(fmt.Sprintf("%s with %d options", name, len(opts)), func(t *testing.T) {
+				driver, client := createTestDriverConcrete(t)
+				other := etcddriver.NewWithLocker(createSecondClient(t, client.Endpoints()))
+
+				ctx, cancel := context.WithTimeout(t.Context(), lockerTestTimeout)
+				t.Cleanup(cancel)
+
+				lockName := testLockName(t)
+
+				first, err := driver.NewLocker(ctx, lockName, opts...)
+				require.NoError(t, err)
+
+				callCtx, callCancel := context.WithCancel(ctx)
+				defer callCancel()
+
+				kv := client.KV
+
+				client.KV = lostAnswers{KV: kv, cancel: callCancel}
+
+				err = lock(first, callCtx)
+				client.KV = kv
+
+				require.ErrorIs(t, err, context.Canceled)
+
+				second, err := other.NewLocker(ctx, lockName)
+				require.NoError(t, err)
+				require.NoError(t, second.TryLock(ctx), "the canceled attempt is in the way")
+				require.NoError(t, second.Unlock(ctx))
+
+				// The locker is good for another attempt.
+				require.NoError(t, first.Lock(ctx))
+				require.NoError(t, first.Unlock(ctx))
+			})
+		}
+	}
 }

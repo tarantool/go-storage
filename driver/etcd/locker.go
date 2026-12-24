@@ -227,6 +227,10 @@ func (l *etcdLocker) acquire(ctx context.Context, lock func(*concurrency.Mutex, 
 	}
 
 	if err != nil {
+		if !errors.Is(err, concurrency.ErrLocked) {
+			l.abandon(ctx, session)
+		}
+
 		return err
 	}
 
@@ -257,15 +261,11 @@ func (l *etcdLocker) lockWithValue(
 		If(etcd.Compare(etcd.CreateRevision(key), "=", 0)).
 		Then(etcd.OpPut(key, string(l.value), etcd.WithLease(session.Lease()))).
 		Commit()
-	if err == nil {
-		err = lock(mutex, ctx)
+	if err != nil {
+		return err //nolint:wrapcheck // Lock and TryLock wrap it.
 	}
 
-	if err != nil && !errors.Is(err, concurrency.ErrLocked) {
-		l.abandon(ctx, session)
-	}
-
-	return err
+	return lock(mutex, ctx)
 }
 
 // abandon ends the session of an attempt that failed. A request that was
