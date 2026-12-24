@@ -10,6 +10,7 @@ import (
 	"github.com/tarantool/go-tarantool/v3/pool"
 
 	tcsdriver "github.com/tarantool/go-storage/v2/driver/tcs"
+	tarantoolkind "github.com/tarantool/go-storage/v2/internal/errkind/tarantool"
 )
 
 func createTCSConnection(ctx context.Context, cfg Config) (tcsdriver.Client, CleanupFunc, error) {
@@ -72,7 +73,7 @@ func probeTCSEndpoints(ctx context.Context, cfg Config, instances []pool.Instanc
 			return nil
 		}
 
-		probeErrs = append(probeErrs, fmt.Errorf("%s: %w", cfg.Endpoints[idx], err))
+		probeErrs = append(probeErrs, fmt.Errorf("%s: %w", cfg.Endpoints[idx], tarantoolkind.Mark(err, false)))
 	}
 
 	return fmt.Errorf("%w: failed to connect to %v: %w",

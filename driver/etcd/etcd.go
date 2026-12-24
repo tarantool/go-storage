@@ -11,6 +11,8 @@ import (
 	etcd "go.etcd.io/etcd/client/v3"
 
 	"github.com/tarantool/go-storage/v2/driver"
+	"github.com/tarantool/go-storage/v2/internal/errkind"
+	etcdkind "github.com/tarantool/go-storage/v2/internal/errkind/etcd"
 	"github.com/tarantool/go-storage/v2/kv"
 	"github.com/tarantool/go-storage/v2/operation"
 	"github.com/tarantool/go-storage/v2/predicate"
@@ -77,6 +79,7 @@ func NewWithLocker(client *etcd.Client) *Driver {
 
 // Execute executes a transactional operation with conditional logic.
 // It processes predicates to determine whether to execute thenOps or elseOps.
+// An error has one of the kinds of the driver package if etcd tells enough of it.
 func (d *Driver) Execute(
 	ctx context.Context,
 	predicates []predicate.Predicate,
@@ -106,9 +109,12 @@ func (d *Driver) Execute(
 
 	txn.Else(elseEtcdOps...)
 
+	// Nothing is sent if the context has ended already.
+	writes := ctx.Err() == nil && errkind.Writes(thenOps, elseOps)
+
 	resp, err := txn.Commit()
 	if err != nil {
-		return tx.Response{}, fmt.Errorf("transaction failed: %w", err)
+		return tx.Response{}, fmt.Errorf("transaction failed: %w", etcdkind.Mark(err, writes))
 	}
 
 	return etcdResponseToTxResponse(resp), nil

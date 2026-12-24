@@ -276,6 +276,21 @@ For a prefix, a key that ends with `/`, there are two predicates:
 `VersionEqual(prefix, 0)` is true if nothing is under it, and
 `VersionNotEqual(prefix, 0)` if anything is.
 
+#### Errors
+The `driver` package has kinds of the errors of a transaction that are the same
+for all the storages. Check them with `errors.Is`; the error of the storage
+itself is in the chain as well.
+
+| Kind | Meaning | Was it carried out? |
+|---|---|---|
+| `driver.ErrPermissionDenied` | the account has no right to do this | no |
+| `driver.ErrUnauthenticated` | the storage does not accept the account | no |
+| `driver.ErrNotLeader` | no leader has taken the request | no, it can be repeated |
+| `driver.ErrTooLarge` | a value or the request is too large | no |
+| `driver.ErrOutcomeUnknown` | there was no answer to a transaction that writes | nobody knows, it may be even later |
+
+An error without a kind is one that the driver knows nothing about.
+
 #### Watch
 The `watch` package delivers real‑time change events. Watch can be set on a
 single key or a prefix.
